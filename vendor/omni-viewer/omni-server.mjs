@@ -1429,6 +1429,26 @@ export class OmniServer {
       return await this.ensureOfficeServer();
     }
 
+    if (act === 'openRemoteOffice') {
+      const remoteHost = String(rawParams.remoteHost || '').trim();
+      let remotePosixPath = String(rawParams.remotePath || rawParams.path || '').trim();
+      if (/^file:\/\//i.test(remotePosixPath)) {
+        try { remotePosixPath = decodeURIComponent(new URL(remotePosixPath).pathname); } catch {}
+      }
+      remotePosixPath = remotePosixPath.replace(/\\/g, '/');
+      const openMode = String(rawParams.openMode || 'browser').trim().toLowerCase();
+      const localCached = await this.fetchRemoteOfficeFile(remoteHost, remotePosixPath);
+      if (openMode === 'app') {
+        return await this.handleRpcAction('openExternal', { target: localCached });
+      }
+      const off = await this.ensureOfficeServer();
+      if (!off?.ok || !off.baseUrl) {
+        return { ok: false, error: off?.error || 'office-viewer_unavailable' };
+      }
+      const targetUrl = `${off.baseUrl}/ui.html?path=${encodeURIComponent(localCached)}&token=${encodeURIComponent(off.token || '')}`;
+      return await this.handleRpcAction('openExternal', { target: targetUrl });
+    }
+
     if (act === 'resolvePath') {
       const parsed = parseRawPathInput(rawParams.rawPath ?? rawParams.path ?? '', rawParams.workspaceHint || '');
       if (parsed.blockedUnc) {

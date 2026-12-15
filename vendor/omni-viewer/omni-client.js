@@ -2455,27 +2455,38 @@ bar.setAttribute('data-testid', 'ag-omni-aux-switcher');
 bar.setAttribute('data-ag-prism-omni-owned', '1');
 if (bar.style) bar.style.pointerEvents = 'auto';
 if (remoteNow && sshHost) {
-const locMeta = getLocalMetaForOffice();
-if (!locMeta) { try { layer.remove(); } catch (_) {} continue; }
-const mkLink = (label, openMode) => {
-const a = D.createElement('a');
-a.className = 'ag-omni-btn';
-a.target = '_blank';
-a.rel = 'noopener noreferrer';
-a.style.textDecoration = 'none';
-a.textContent = label;
-a.href = buildViewerUrl(locMeta, { filePath, kind: 'office', remoteHost: sshHost }) + (openMode === 'app' ? '&openMode=app' : '');
-return a;
+const mkRemoteBtn = (label, openMode) => {
+const btn = D.createElement('button');
+btn.type = 'button';
+btn.className = 'ag-omni-btn';
+btn.textContent = label;
+btn.addEventListener('click', async (ev) => {
+ev.preventDefault();
+ev.stopPropagation();
+if (btn.disabled) return;
+btn.disabled = true;
+const prevText = btn.textContent;
+btn.textContent = '拉取中...';
+try {
+const res = await callOmniRpc('openRemoteOffice', { remoteHost: sshHost, remotePath: filePath, openMode }, 30000);
+btn.textContent = res?.ok ? '已打开' : (res?.error || '打开失败');
+setTimeout(() => { btn.textContent = prevText; btn.disabled = false; }, 1600);
+} catch (_) {
+btn.textContent = '打开失败';
+setTimeout(() => { btn.textContent = prevText; btn.disabled = false; }, 1600);
+}
+});
+return btn;
 };
-const aBrowser = mkLink('在浏览器中用 Office Viewer 预览', 'browser');
-aBrowser.setAttribute('data-active', '1');
-const aApp = mkLink('用本机 Word / WPS 打开', 'app');
-bar.appendChild(aBrowser);
-bar.appendChild(aApp);
+const btnBrowser = mkRemoteBtn('在浏览器中用 Office Viewer 预览', 'browser');
+btnBrowser.setAttribute('data-active', '1');
+const btnApp = mkRemoteBtn('用本机 Word / WPS 打开', 'app');
+bar.appendChild(btnBrowser);
+bar.appendChild(btnApp);
 layer.appendChild(bar);
 portal.appendChild(layer);
 const rec = {
-viewEl, hostEl, layer, bar, btnWb: aBrowser, btnRaw: aApp,
+viewEl, hostEl, layer, bar, btnWb: btnBrowser, btnRaw: btnApp,
 sandboxBadge: null, noticeEl: null, iframe: null,
 filePath, activeMode: 'raw', userToggled: true, sizeBlocked: false, fileSize: null, gen: 1,
 isRemoteOfficeBar: true,
