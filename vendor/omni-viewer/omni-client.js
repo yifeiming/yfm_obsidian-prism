@@ -892,6 +892,16 @@
       return (serverMeta = { baseUrl: String(src.baseUrl).replace(/\/+$/, ''), token: String(src.token), port: src.port || null });
     }
     const isRemote = () => Boolean(env.remoteAuthority || isRemoteWindow(W, D));
+    const getRemoteSshHost = () => {
+      const auth = String(env.remoteAuthority || detectRemoteAuthority(W, D) || '').trim();
+      const m = auth.match(/^ssh-remote\+([^\s/\\]+)/i);
+      return m ? m[1] : '';
+    };
+    const getLocalMetaForOffice = () => {
+      const src = serverMeta || W?.__agPrismOmniServerMeta;
+      if (!src?.baseUrl || !src?.token) return null;
+      return { baseUrl: String(src.baseUrl).replace(/\/+$/, ''), token: String(src.token), port: src.port || null };
+    };
 
     async function ensureServerMeta() {
       if (isRemote()) return null;
@@ -1243,6 +1253,7 @@
         ['accent', vs.accent], ['corners', vs.corners], ['lang', vs.lang],
       ];
       if (opts.name) pairs.push(['name', String(opts.name)]);
+      if (opts.remoteHost) pairs.push(['remoteHost', String(opts.remoteHost)]);
       if (opts.lineStart) pairs.push(['lineStart', String(opts.lineStart)]);
       if (opts.lineEnd) pairs.push(['lineEnd', String(opts.lineEnd)]);
       const qs = pairs.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
@@ -1303,7 +1314,19 @@
       const lineEnd = opts.lineEnd ?? parsed.lineEnd ?? null;
       const mode = opts.mode || 'workbench';
       if (mode === 'reveal') return revealFileInFolder(cleanPath, opts.rawUri);
-      if (isRemote()) return mode === 'external' ? openExternalTarget(cleanPath) : false;
+      if (isRemote()) {
+        if (mode !== 'external' && detectPreviewKind(cleanPath, opts.kind) === 'office') {
+          const sshHost = getRemoteSshHost();
+          const locMeta = getLocalMetaForOffice();
+          if (sshHost && locMeta) {
+            const baseTitle = opts.title || getBaseName(cleanPath);
+            const preferredTabId = `prism-omni__${shortStableHash((sshHost + ':' + normalizeSlashes(cleanPath)).toLowerCase())}`;
+            const viewerUrl = buildViewerUrl(locMeta, { filePath: cleanPath, kind: 'office', name: baseTitle, remoteHost: sshHost });
+            return openInHostNativeBrowserTab(viewerUrl, { title: baseTitle, preferredTabId });
+          }
+        }
+        return mode === 'external' ? openExternalTarget(cleanPath) : false;
+      }
       if (mode === 'external' || !enabled) return openExternalTarget(cleanPath);
 
       let finalPath = cleanPath;
@@ -1616,7 +1639,7 @@ const anchor = findClosest(el, 'a[href]');
 if (anchor) {
 if (anchor.hasAttribute('download')) return;
 const href = String(anchor.getAttribute('href') || '').trim();
-if (/^(?:file|antigravity-ide):/i.test(href) && !isRemote()) {
+if (/^(?:file|antigravity-ide):/i.test(href) && (!isRemote() || Boolean(getRemoteSshHost()))) {
 const parsedLink = parseFileUriToPath(href);
 if (parsedLink.filePath && detectPreviewKind(parsedLink.filePath) === 'office') {
 ev.preventDefault();
@@ -1630,7 +1653,7 @@ if (!isHttpUrl(href) || !findClosest(anchor, '.ag-prism-thought-overlay')) retur
 ev.preventDefault(); ev.stopPropagation(); void openUrl(href, resolveEffectiveLinkMode(ev));
 return;
 }
-if (!isRemote() && findClosest(el, '[data-testid="conversation-view"]')) {
+if ((!isRemote() || Boolean(getRemoteSshHost())) && findClosest(el, '[data-testid="conversation-view"]')) {
 const pillEl = findClosest(el, '[data-testid="entity-pill"], [data-testid="file-pill"], [data-testid*="pill"], button, [role="button"], span[class*="cursor-pointer"]');
 if (pillEl) {
 const pillHint = readFiberFileHint(pillEl, 12);
@@ -2287,12 +2310,14 @@ openContextMenuAt(ev.clientX || 0, ev.clientY || 0, built.header, built.entries)
     }
 
 async function maybeAutoActivateAux(rec) {
-if (isRemote()) return;
+const sshHost = isRemote() ? getRemoteSshHost() : '';
+const kind = detectPreviewKind(rec.filePath);
+if (isRemote() && !(sshHost && kind === 'office')) return;
 const opGen = rec.gen;
 if (hasHostUnsupportedState(rec.viewEl, rec.hostEl)) {
-if (rec.activeMode === 'workbench' && rec.iframe && serverMeta?.baseUrl && serverMeta?.token) {
-const kind = detectPreviewKind(rec.filePath);
-const nextSrc = buildViewerUrl(serverMeta, { filePath: rec.filePath, kind });
+const activeMeta = sshHost ? getLocalMetaForOffice() : serverMeta;
+if (rec.activeMode === 'workbench' && rec.iframe && activeMeta?.baseUrl && activeMeta?.token) {
+const nextSrc = buildViewerUrl(activeMeta, { filePath: rec.filePath, kind, remoteHost: sshHost || undefined });
 if (rec.iframe.src !== nextSrc) { rec.iframe.removeAttribute('data-wb-ready'); rec.iframe.src = nextSrc; }
 if (kind !== 'office') pushWorkbenchSyncToIframe(rec.iframe, { filePath: rec.filePath });
 } else {
@@ -2383,7 +2408,9 @@ return candidates;
 }
 
 function decorateAuxUnsupportedViews(scopeEl) {
-if (isRemote()) {
+const remoteNow = isRemote();
+const sshHost = remoteNow ? getRemoteSshHost() : '';
+if (remoteNow && !sshHost) {
 for (const rec of Array.from(mountedAuxSwitches)) unmountSingleAuxSwitch(rec);
 return;
 }
@@ -2397,6 +2424,7 @@ if (!rawAttr) continue;
 const { filePath } = parseFileUriToPath(rawAttr);
 const ext = getFileExt(filePath);
 if (!ext || !AUX_SWITCHABLE_EXTS.has(ext)) continue;
+if (remoteNow && detectPreviewKind(filePath) !== 'office') continue;
 const hostEl = resolveAuxMountHost(viewEl);
 if (auxSwitchByHost.has(hostEl) || hasMountedAuxAncestor(hostEl)) continue;
 const portal = getAuxPortal();
@@ -2438,7 +2466,8 @@ if (!isAuto) rec.userToggled = true;
 if (toWorkbench) {
 const previewKind = detectPreviewKind(rec.filePath);
 const isOffice = previewKind === 'office';
-const meta = await ensureServerMeta();
+const sshHost = isRemote() ? getRemoteSshHost() : '';
+const meta = (isOffice && sshHost) ? getLocalMetaForOffice() : await ensureServerMeta();
 if (isRecStale(rec, opGen)) return;
 if (isAuto && rec.userToggled) return;
 if (!meta) { if (!isAuto) void openFile(rec.filePath, { mode: 'workbench' }); return; }
@@ -2470,7 +2499,7 @@ rec.layer.appendChild(ifr);
 } else if (isOffice) {
 rec.iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
 }
-const nextSrc = buildViewerUrl(meta, { filePath: rec.filePath, kind: previewKind });
+const nextSrc = buildViewerUrl(meta, { filePath: rec.filePath, kind: previewKind, remoteHost: sshHost || undefined });
 rec.iframe.hidden = false;
 if (rec.iframe.style) {
 rec.iframe.style.opacity = '1';

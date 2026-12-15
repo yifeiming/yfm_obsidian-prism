@@ -733,6 +733,97 @@ export class OmniServer {
     return this._officeStarting;
   }
 
+  async fetchRemoteOfficeFile(remoteHost, remotePath) {
+    const host = String(remoteHost || '').trim();
+    const rPath = String(remotePath || '').trim();
+    if (!host || host.startsWith('-') || !/^[a-zA-Z0-9._:@-]+$/.test(host)) {
+      throw new Error('Invalid remoteHost');
+    }
+    if (!rPath.startsWith('/') || rPath.includes('\0')) {
+      throw new Error('Invalid remotePath');
+    }
+    const ext = path.extname(rPath).toLowerCase();
+    if (!['.docx', '.doc', '.xlsx', '.xls', '.pptx'].includes(ext)) {
+      throw new Error(`Unsupported remote Office extension: ${ext}`);
+    }
+    const sq = `'${rPath.replace(/'/g, "'\\''")}'`;
+    const sshBaseArgs = ['-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=5', '--', host];
+
+    const statOut = await new Promise((resolve, reject) => {
+      const child = spawn('ssh', [...sshBaseArgs, `stat -c '%Y %s' -- ${sq}`], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error('Remote stat timeout')); }, 10000);
+      child.stdout?.on('data', (c) => { out += String(c); });
+      child.stderr?.on('data', (c) => { err += String(c); });
+      child.on('error', (e) => { clearTimeout(timer); reject(e); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0) reject(new Error(err.trim() || `Remote stat exited ${code}`));
+        else resolve(out.trim());
+      });
+    });
+
+    const parts = statOut.split(/\s+/);
+    const mtime = parts[0] || '0';
+    const size = Number(parts[1] || '0');
+    if (!Number.isFinite(size) || size <= 0) throw new Error('Remote file is empty or unreadable');
+    if (size > 100 * 1024 * 1024) throw new Error('Remote Office file exceeds 100MB limit');
+
+    const key = crypto.createHash('sha256').update(`${host}\0${rPath}\0${mtime}\0${size}`).digest('hex').slice(0, 16);
+    const safeName = path.basename(rPath).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || `remote${ext}`;
+    const cacheDir = path.join(os.tmpdir(), 'ag-prism-remote-office', key);
+    const localPath = path.join(cacheDir, safeName);
+
+    try {
+      const existing = await fs.promises.stat(localPath);
+      if (existing.isFile() && existing.size === size) return localPath;
+    } catch {}
+
+    await fs.promises.mkdir(cacheDir, { recursive: true });
+    const tmpPath = `${localPath}.${process.pid}.${Date.now()}.tmp`;
+    await new Promise((resolve, reject) => {
+      const child = spawn('ssh', [...sshBaseArgs, `cat -- ${sq}`], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const ws = fs.createWriteStream(tmpPath);
+      let err = '';
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        try { ws.destroy(); } catch {}
+        reject(new Error('Remote file download timeout'));
+      }, 45000);
+      child.stdout.pipe(ws);
+      child.stderr?.on('data', (c) => { err += String(c); });
+      let failed = false;
+      const fail = (e) => {
+        if (failed) return;
+        failed = true;
+        clearTimeout(timer);
+        try { ws.destroy(); } catch {}
+        fs.promises.unlink(tmpPath).catch(() => {});
+        reject(e);
+      };
+      ws.on('error', fail);
+      child.on('error', fail);
+      child.on('close', (code) => {
+        if (failed) return;
+        if (code !== 0) return fail(new Error(err.trim() || `Remote cat exited ${code}`));
+        ws.end(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    });
+
+    await fs.promises.rename(tmpPath, localPath);
+    return localPath;
+  }
+
   getServerInfo() {
     return {
       ok: Boolean(this.server && this.port > 0),
@@ -1161,6 +1252,30 @@ export class OmniServer {
       if (pathname === '/viewer') {
         const rawPath = u.searchParams.get('path') || '';
         const reqKind = (u.searchParams.get('kind') || 'auto').trim().toLowerCase();
+        const remoteHost = String(u.searchParams.get('remoteHost') || '').trim();
+
+        if (remoteHost && rawPath) {
+          let remotePosixPath = String(rawPath).trim();
+          if (/^file:\/\//i.test(remotePosixPath)) {
+            try { remotePosixPath = decodeURIComponent(new URL(remotePosixPath).pathname); } catch {}
+          }
+          remotePosixPath = remotePosixPath.replace(/\\/g, '/');
+          if (['.docx', '.doc', '.xlsx', '.xls', '.pptx'].includes(path.extname(remotePosixPath).toLowerCase())) {
+            try {
+              const localCached = await this.fetchRemoteOfficeFile(remoteHost, remotePosixPath);
+              const off = await this.ensureOfficeServer();
+              if (off?.ok && off.baseUrl) {
+                const targetUrl = `${off.baseUrl}/ui.html?path=${encodeURIComponent(localCached)}&token=${encodeURIComponent(off.token || '')}`;
+                res.writeHead(302, { Location: targetUrl, 'Cache-Control': 'no-store' });
+                res.end();
+                return;
+              }
+            } catch (err) {
+              return this._sendJson(res, 502, { ok: false, error: err?.message || 'Remote Office fetch failed' });
+            }
+          }
+        }
+
         const parsed = rawPath ? parseRawPathInput(rawPath) : { cleanPath: '', blockedUnc: false };
         if (parsed.blockedUnc) {
           return this._sendJson(res, 403, { ok: false, error: 'Blocked remote UNC path' });
