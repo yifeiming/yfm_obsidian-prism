@@ -32,6 +32,7 @@ const {
 } = require(path.join(ROOT_DIR, "cdp.js"));
 const im = require(path.join(ROOT_DIR, "src", "platform", "install-manifest.cjs"));
 const repoSync = require(path.join(ROOT_DIR, "src", "platform", "repo-sync.cjs"));
+const { ensureOfficeViewerPlugin } = require(path.join(ROOT_DIR, "src", "platform", "office-viewer-addon.cjs"));
 const { formatInstallSelfCheckSummaryLocalized } = require(path.join(ROOT_DIR, "src", "utils", "install-summary-i18n.cjs"));
 
 function resolveDefaultPluginVersion(sourceDir = ROOT_DIR) {
@@ -1739,6 +1740,11 @@ async function installPlugin(opts = {}) {
     } catch {}
   }
 
+  let officeViewer = { ok: false, skipped: true };
+  if (isDefaultTarget && !isAutomatedTestRuntime() && !opts.noOfficeViewer) {
+    officeViewer = ensureOfficeViewerPlugin({ pluginsRoot: path.dirname(targetDir) });
+  }
+
   let daemonInfo = { started: false, pid: null, method: null, pidVerified: false };
   let liveCheck = { cdpPort: null, attachedPages: [] };
 
@@ -1832,6 +1838,7 @@ async function installPlugin(opts = {}) {
     deferredRelaunchHost,
     sidebarStudio,
     selfCheck,
+    officeViewer,
     daemon: daemonInfo,
     live: liveCheck,
   };
