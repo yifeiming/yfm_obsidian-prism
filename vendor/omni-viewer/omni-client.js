@@ -31,6 +31,8 @@
   const REMOTE_AUTH_RE = /^(?:ssh-remote|wsl|dev-container|attached-container|tunnel|codespaces|remote)(?:\+|$|:)/i;
   const REMOTE_URL_RE = /(?:^|[?&#])(?:remoteAuthority|vscodeRemoteAuthority)=([^&#]+)|(?:vscode-remote:|ssh-remote\+|dev-container\+)/i;
   const REMOTE_TITLE_RE = /\[(?:SSH|WSL|Dev Container|Tunnel|Codespaces)(?::|\]|\s)/i;
+  let _cachedSshAuth = '';
+  let _cachedSshAt = 0;
   function detectRemoteAuthority(win, doc) {
     const w = win || (typeof window !== 'undefined' ? window : null);
     const d = doc || w?.document || null;
@@ -50,13 +52,17 @@
     }
     const tm = String(d?.title || '').match(REMOTE_TITLE_RE);
     if (tm) return tm[0].replace(/^\[|[\]:\s]+$/g, '');
+    const now = Date.now();
+    if (now - _cachedSshAt < 2000) return _cachedSshAuth;
+    _cachedSshAt = now;
+    _cachedSshAuth = '';
     try {
       const sshEl = d?.querySelector?.('[data-testid="ssh-machine-switcher"]');
       const sshTxt = String(sshEl?.textContent || '').trim();
       const sm = sshTxt.match(/^SSH:\s*(\S+)/i);
-      if (sm) return `ssh-remote+${sm[1]}`;
+      if (sm) _cachedSshAuth = `ssh-remote+${sm[1]}`;
     } catch (_) {}
-    return '';
+    return _cachedSshAuth;
   }
   const isRemoteWindow = (win, doc) => Boolean(detectRemoteAuthority(win, doc));
 
@@ -173,7 +179,7 @@
   ].join(', ');
 
   const HOST_AUX_ERROR_RE =
-    /exceeds the \d+\s*MB display limit|Failed to read file content|Preview is not available for this file type|Unable to display/i;
+    /exceeds the \d+\s*MB display limit|Failed to read file content|Preview is not available for this file type|Unable to display|此文件类型不支持预览|读取文件内容失败/i;
 
   const BARE_TOKEN_RE = new RegExp(
     [
@@ -506,7 +512,7 @@
 
   function matchesShallowHostError(root) {
     if (!root || root.nodeType !== 1 || isShallowErrorSkipEl(root)) return false;
-    if ((root.childElementCount ?? root.children?.length ?? 0) > 40) return false;
+    if ((root.childElementCount ?? root.children?.length ?? 0) > 16) return false;
     const queue = [root];
     let elCount = 0;
     let totalChars = 0;
@@ -515,9 +521,9 @@
       const el = queue[head];
       if (el !== root) {
         if (isShallowErrorSkipEl(el)) continue;
-        if ((el.childElementCount ?? el.children?.length ?? 0) > 40) return false;
+        if ((el.childElementCount ?? el.children?.length ?? 0) > 16) return false;
       }
-      if (++elCount > 40) return false;
+      if (++elCount > 16) return false;
       const kids = el.childNodes;
       if (!kids) continue;
       for (let i = 0; i < kids.length; i++) {
@@ -531,7 +537,7 @@
           if (totalChars > 4096) return false;
           parts.push(v);
         } else if (ch.nodeType === 1 && !isShallowErrorSkipEl(ch)) {
-          if (queue.length >= 40) return false;
+          if (queue.length >= 16) return false;
           queue.push(ch);
         }
       }
@@ -1639,7 +1645,7 @@ const anchor = findClosest(el, 'a[href]');
 if (anchor) {
 if (anchor.hasAttribute('download')) return;
 const href = String(anchor.getAttribute('href') || '').trim();
-if (/^(?:file|antigravity-ide):/i.test(href) && (!isRemote() || Boolean(getRemoteSshHost()))) {
+if (/^(?:file|antigravity-ide):/i.test(href) && !isRemote()) {
 const parsedLink = parseFileUriToPath(href);
 if (parsedLink.filePath && detectPreviewKind(parsedLink.filePath) === 'office') {
 ev.preventDefault();
@@ -1653,7 +1659,7 @@ if (!isHttpUrl(href) || !findClosest(anchor, '.ag-prism-thought-overlay')) retur
 ev.preventDefault(); ev.stopPropagation(); void openUrl(href, resolveEffectiveLinkMode(ev));
 return;
 }
-if ((!isRemote() || Boolean(getRemoteSshHost())) && findClosest(el, '[data-testid="conversation-view"]')) {
+if (!isRemote() && findClosest(el, '[data-testid="conversation-view"]')) {
 const pillEl = findClosest(el, '[data-testid="entity-pill"], [data-testid="file-pill"], [data-testid*="pill"], button, [role="button"], span[class*="cursor-pointer"]');
 if (pillEl) {
 const pillHint = readFiberFileHint(pillEl, 12);
@@ -2115,6 +2121,7 @@ openContextMenuAt(ev.clientX || 0, ev.clientY || 0, built.header, built.entries)
       if (!shell || shell === D?.body || shell === D?.documentElement) return false;
       const shellTid = String(shell.getAttribute?.('data-testid') || '');
       if (shellTid.includes('split') || shellTid === 'overview-panel-host' || shellTid === 'conversation-view') return false;
+      if (shell.querySelector?.('[data-testid="conversation-view"]')) return false;
       return !findClosest(shell, '[data-testid="conversation-view"], aside, .agy-home, .ag-omni-menu');
     }
 
