@@ -1449,6 +1449,73 @@ export class OmniServer {
       return await this.handleRpcAction('openExternal', { target: targetUrl });
     }
 
+    if (act === 'renderRemoteOffice') {
+      const remoteHost = String(rawParams.remoteHost || '').trim();
+      let remotePosixPath = String(rawParams.remotePath || rawParams.path || '').trim();
+      if (/^file:\/\//i.test(remotePosixPath)) {
+        try { remotePosixPath = decodeURIComponent(new URL(remotePosixPath).pathname); } catch {}
+      }
+      remotePosixPath = remotePosixPath.replace(/\\/g, '/');
+      const theme = rawParams.theme === 'light' ? 'light' : 'dark';
+      const localCached = await this.fetchRemoteOfficeFile(remoteHost, remotePosixPath);
+      const off = await this.ensureOfficeServer();
+      if (!off?.ok || !off.baseUrl) {
+        return { ok: false, error: off?.error || 'office-viewer_unavailable' };
+      }
+      const ext = path.extname(localCached).toLowerCase();
+      const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const wrapDocHtml = (title, bodyHtml) => {
+        const isDark = theme === 'dark';
+        return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escHtml(title)}</title><style>
+          :root{color-scheme:${isDark ? 'dark' : 'light'}}
+          *{box-sizing:border-box}
+          body{margin:0;padding:24px 18px 56px;background:${isDark ? '#111216' : '#f1f3f6'};color:${isDark ? '#e6e8ee' : '#1b1f24'};font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.7;font-size:14.5px}
+          .page{max-width:860px;margin:0 auto;padding:36px 42px;background:${isDark ? '#181a20' : '#ffffff'};border:1px solid ${isDark ? 'rgba(255,255,255,.08)' : 'rgba(15,23,42,.08)'};border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,${isDark ? '.35' : '.06'})}
+          h1,h2,h3,h4{line-height:1.35;margin:1.25em 0 .55em;color:${isDark ? '#f5f7fb' : '#111827'}}
+          h1{font-size:1.55em;border-bottom:1px solid ${isDark ? 'rgba(255,255,255,.1)' : '#e5e7eb'};padding-bottom:.35em}
+          p{margin:.55em 0}
+          img{max-width:100%;height:auto;display:block;margin:14px auto;border-radius:6px;background:#fff}
+          table{width:100%;border-collapse:collapse;margin:14px 0;font-size:13px;overflow-x:auto;display:block}
+          th,td{border:1px solid ${isDark ? 'rgba(255,255,255,.14)' : '#d0d7de'};padding:6px 10px;text-align:left;vertical-align:top}
+          th{background:${isDark ? 'rgba(255,255,255,.06)' : '#f6f8fa'};font-weight:600}
+          pre,code{font-family:Consolas,"Cascadia Code",monospace;background:${isDark ? 'rgba(255,255,255,.06)' : '#f3f4f6'};border-radius:4px}
+          code{padding:1px 5px;font-size:0.9em}
+          .slide{margin-bottom:24px;padding:24px 28px;border-radius:10px;background:${isDark ? '#1e2129' : '#fff'};border:1px solid ${isDark ? 'rgba(255,255,255,.1)' : '#e2e8f0'}}
+          .slide-num{font-size:12px;opacity:.65;margin-bottom:8px;font-weight:600}
+          .notes{margin-top:12px;padding-top:10px;border-top:1px dashed ${isDark ? 'rgba(255,255,255,.12)' : '#cbd5e1'};font-size:12.5px;opacity:.8}
+        </style></head><body><main class="page">${bodyHtml}</main></body></html>`;
+      };
+
+      if (ext === '.docx' || ext === '.doc') {
+        const resp = await fetch(`${off.baseUrl}/api/reading?path=${encodeURIComponent(localCached)}&token=${encodeURIComponent(off.token)}`);
+        const data = await resp.json();
+        if (!resp.ok || !data?.html) {
+          return { ok: false, error: data?.error || `reading failed (${resp.status})` };
+        }
+        return { ok: true, mode: 'html', html: wrapDocHtml(path.basename(localCached), data.html) };
+      }
+
+      const resp = await fetch(`${off.baseUrl}/api/view?path=${encodeURIComponent(localCached)}&token=${encodeURIComponent(off.token)}`);
+      const data = await resp.json();
+      if (!resp.ok) return { ok: false, error: data?.error || `view failed (${resp.status})` };
+
+      if (ext === '.xlsx' || ext === '.xls') {
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        const tbl = `<h2>${escHtml(data.activeSheet || path.basename(localCached))}</h2><table>` +
+          rows.map((r, ri) => `<tr>${(Array.isArray(r) ? r : []).map((c) => (ri === 0 ? `<th>${escHtml(c)}</th>` : `<td>${escHtml(c)}</td>`)).join('')}</tr>`).join('') +
+          '</table>';
+        return { ok: true, mode: 'html', html: wrapDocHtml(path.basename(localCached), tbl) };
+      }
+
+      const slides = Array.isArray(data.slides) ? data.slides : [];
+      const slidesHtml = slides.map((sl, i) => {
+        const texts = Array.isArray(sl.texts) ? sl.texts.map((t) => `<p>${escHtml(t)}</p>`).join('') : '';
+        const notes = sl.notes ? `<div class="notes"><strong>备注：</strong>${escHtml(sl.notes)}</div>` : '';
+        return `<section class="slide"><div class="slide-num">Slide ${sl.index || i + 1}</div>${texts}${notes}</section>`;
+      }).join('');
+      return { ok: true, mode: 'html', html: wrapDocHtml(path.basename(localCached), slidesHtml || '<p>无可显示的幻灯片内容</p>') };
+    }
+
     if (act === 'resolvePath') {
       const parsed = parseRawPathInput(rawParams.rawPath ?? rawParams.path ?? '', rawParams.workspaceHint || '');
       if (parsed.blockedUnc) {

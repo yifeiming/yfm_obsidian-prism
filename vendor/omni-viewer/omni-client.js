@@ -2288,6 +2288,10 @@ openContextMenuAt(ev.clientX || 0, ev.clientY || 0, built.header, built.entries)
       rec.gen += 1;
       try { auxResizeObserver?.unobserve?.(rec.hostEl); } catch (_) {}
       try { rec.layer?.remove?.(); } catch (_) {}
+      if (rec.blobUrl) {
+        try { W?.URL?.revokeObjectURL?.(rec.blobUrl); } catch (_) {}
+        rec.blobUrl = null;
+      }
       auxSwitchByHost.delete(rec.hostEl);
       auxSwitchByView.delete(rec.viewEl);
       rec.sandboxBadge = null;
@@ -2455,48 +2459,99 @@ bar.setAttribute('data-testid', 'ag-omni-aux-switcher');
 bar.setAttribute('data-ag-prism-omni-owned', '1');
 if (bar.style) bar.style.pointerEvents = 'auto';
 if (remoteNow && sshHost) {
-const mkRemoteBtn = (label, openMode) => {
-const btn = D.createElement('button');
-btn.type = 'button';
-btn.className = 'ag-omni-btn';
-btn.textContent = label;
-btn.addEventListener('click', async (ev) => {
-ev.preventDefault();
-ev.stopPropagation();
-if (btn.disabled) return;
-btn.disabled = true;
-const prevText = btn.textContent;
-btn.textContent = '拉取中...';
-try {
-const res = await callOmniRpc('openRemoteOffice', { remoteHost: sshHost, remotePath: filePath, openMode }, 30000);
-btn.textContent = res?.ok ? '已打开' : (res?.error || '打开失败');
-setTimeout(() => { btn.textContent = prevText; btn.disabled = false; }, 1600);
-} catch (_) {
-btn.textContent = '打开失败';
-setTimeout(() => { btn.textContent = prevText; btn.disabled = false; }, 1600);
-}
-});
-return btn;
-};
-const btnBrowser = mkRemoteBtn('在浏览器中用 Office Viewer 预览', 'browser');
-btnBrowser.setAttribute('data-active', '1');
-const btnApp = mkRemoteBtn('用本机 Word / WPS 打开', 'app');
-bar.appendChild(btnBrowser);
-bar.appendChild(btnApp);
+const btnWbR = D.createElement('button');
+btnWbR.type = 'button'; btnWbR.className = 'ag-omni-btn';
+btnWbR.textContent = '检视台视图';
+btnWbR.setAttribute('data-active', '1');
+const btnRawR = D.createElement('button');
+btnRawR.type = 'button'; btnRawR.className = 'ag-omni-btn';
+btnRawR.textContent = '原始视图';
+const btnAppR = D.createElement('button');
+btnAppR.type = 'button'; btnAppR.className = 'ag-omni-btn';
+btnAppR.textContent = '用本机 Word / WPS 打开';
+bar.appendChild(btnWbR);
+bar.appendChild(btnRawR);
+bar.appendChild(btnAppR);
 layer.appendChild(bar);
 portal.appendChild(layer);
 const rec = {
-viewEl, hostEl, layer, bar, btnWb: btnBrowser, btnRaw: btnApp,
-sandboxBadge: null, noticeEl: null, iframe: null,
-filePath, activeMode: 'raw', userToggled: true, sizeBlocked: false, fileSize: null, gen: 1,
+viewEl, hostEl, layer, bar, btnWb: btnWbR, btnRaw: btnRawR,
+sandboxBadge: null, noticeEl: null, iframe: null, blobUrl: null,
+filePath, activeMode: 'raw', userToggled: false, sizeBlocked: false, fileSize: null, gen: 1,
 isRemoteOfficeBar: true,
-switchMode: async () => {},
 };
+const switchRemoteMode = async (toWorkbench) => {
+if (toWorkbench) {
+btnWbR.setAttribute('data-active', '1');
+btnRawR.removeAttribute('data-active');
+rec.activeMode = 'workbench';
+rec.layer.setAttribute('data-active-mode', 'workbench');
+if (!rec.iframe) {
+const ifr = markNoTranslate(D.createElement('iframe'));
+ifr.className = 'ag-omni-aux-overlay';
+ifr.setAttribute('data-testid', 'ag-omni-aux-iframe');
+ifr.setAttribute('data-ag-prism-omni-owned', '1');
+ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+if (ifr.style) {
+ifr.style.backgroundColor = 'var(--ag-cs-tonal-0,var(--background,#0B0B0E))';
+ifr.style.opacity = '1';
+ifr.style.pointerEvents = 'auto';
+}
+rec.iframe = ifr;
+rec.layer.appendChild(ifr);
+}
+rec.iframe.hidden = false;
+if (rec.iframe.style) { rec.iframe.style.opacity = '1'; rec.iframe.style.pointerEvents = 'auto'; }
+if (!rec.blobUrl) {
+const vs = readVisualState();
+const bg = vs.theme === 'light' ? '#f1f3f6' : '#111216';
+const fg = vs.theme === 'light' ? '#334155' : '#cbd5e1';
+rec.iframe.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:${bg};color:${fg};font-family:sans-serif;font-size:14px">正在从远程服务器加载文档预览...</body>`;
+const opGen = rec.gen;
+const res = await callOmniRpc('renderRemoteOffice', { remoteHost: sshHost, remotePath: filePath, theme: vs.theme }, 45000);
+if (isRecStale(rec, opGen)) return;
+if (res?.ok && res.html) {
+const blob = new Blob([res.html], { type: 'text/html;charset=utf-8' });
+rec.blobUrl = W.URL.createObjectURL(blob);
+rec.iframe.removeAttribute('srcdoc');
+rec.iframe.src = rec.blobUrl;
+} else {
+rec.iframe.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:${bg};color:#f87171;font-family:sans-serif;font-size:14px">预览加载失败：${String(res?.error || '未知错误').replace(/</g, '&lt;')}</body>`;
+}
+}
+syncAllAuxLayerRects();
+} else {
+btnRawR.setAttribute('data-active', '1');
+btnWbR.removeAttribute('data-active');
+rec.activeMode = 'raw';
+rec.layer.removeAttribute('data-active-mode');
+if (rec.iframe) {
+rec.iframe.hidden = true;
+if (rec.iframe.style) rec.iframe.style.pointerEvents = 'none';
+}
+}
+};
+rec.switchMode = switchRemoteMode;
+btnWbR.addEventListener('click', () => void switchRemoteMode(true));
+btnRawR.addEventListener('click', () => void switchRemoteMode(false));
+btnAppR.addEventListener('click', async (ev) => {
+ev.preventDefault(); ev.stopPropagation();
+if (btnAppR.disabled) return;
+btnAppR.disabled = true;
+const prev = btnAppR.textContent;
+btnAppR.textContent = '打开中...';
+try {
+const res = await callOmniRpc('openRemoteOffice', { remoteHost: sshHost, remotePath: filePath, openMode: 'app' }, 30000);
+btnAppR.textContent = res?.ok ? '已打开' : '失败';
+} catch (_) { btnAppR.textContent = '失败'; }
+setTimeout(() => { btnAppR.textContent = prev; btnAppR.disabled = false; }, 1600);
+});
 auxSwitchByHost.set(hostEl, rec);
 auxSwitchByView.set(viewEl, rec);
 mountedAuxSwitches.add(rec);
 try { ensureAuxResizeObserver()?.observe?.(hostEl); } catch (_) {}
 syncAllAuxLayerRects();
+void switchRemoteMode(true);
 continue;
 }
 const btnWb = D.createElement('button');
