@@ -49,7 +49,14 @@
       if (m) return m[1] || m[0];
     }
     const tm = String(d?.title || '').match(REMOTE_TITLE_RE);
-    return tm ? tm[0].replace(/^\[|[\]:\s]+$/g, '') : '';
+    if (tm) return tm[0].replace(/^\[|[\]:\s]+$/g, '');
+    try {
+      const sshEl = d?.querySelector?.('[data-testid="ssh-machine-switcher"]');
+      const sshTxt = String(sshEl?.textContent || '').trim();
+      const sm = sshTxt.match(/^SSH:\s*(\S+)/i);
+      if (sm) return `ssh-remote+${sm[1]}`;
+    } catch (_) {}
+    return '';
   }
   const isRemoteWindow = (win, doc) => Boolean(detectRemoteAuthority(win, doc));
 
