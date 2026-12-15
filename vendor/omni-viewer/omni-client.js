@@ -100,6 +100,7 @@
     csv: 'table', tsv: 'table', jsonl: 'table', ndjson: 'table',
     ttf: 'font', otf: 'font', woff: 'font', woff2: 'font',
     mmd: 'mermaid', mermaid: 'mermaid',
+    docx: 'office', doc: 'office', xlsx: 'office', xls: 'office', pptx: 'office',
   };
 
   const AUX_SWITCHABLE_EXTS = new Set(Object.keys(PREVIEW_KIND_BY_EXT));
@@ -456,12 +457,14 @@
         const p = cur.memoizedProps || (depth === 0 ? cur : null);
         if (!p || typeof p !== 'object') continue;
         const direct =
-          p.fileUri || p.uri || p.filePath || p.absoluteUri || p.href ||
+          p.fileUri || p.uri || p.filePath || p.absoluteUri || p.absolutePath || p.fullPath || p.fsPath || p.href || p.path ||
           p['data-uri'] || p['data-active-file-uri'] || p['data-file-uri'];
-        if (typeof direct === 'string' && (direct.startsWith('file://') || /[\\/]/.test(direct))) return direct;
-        const parsedObj = p.parsedUri || p.resource;
-        const objPath = parsedObj && typeof parsedObj === 'object' ? (parsedObj.fsPath || parsedObj.path || '') : '';
-        if (typeof objPath === 'string' && (objPath.startsWith('file://') || /[\\/]/.test(objPath))) return objPath;
+        if (typeof direct === 'string' && (direct.startsWith('file://') || direct.startsWith('antigravity-ide://') || /[\\/]/.test(direct))) return direct;
+        const parsedObj = p.parsedUri || p.resource || p.file || p.tab || p.document || p.target || p.item || p.node;
+        const objPath = parsedObj && typeof parsedObj === 'object'
+          ? (parsedObj.fsPath || parsedObj.fileUri || parsedObj.uri || parsedObj.path || parsedObj.filePath || parsedObj.absolutePath || parsedObj.fullPath || '')
+          : '';
+        if (typeof objPath === 'string' && (objPath.startsWith('file://') || objPath.startsWith('antigravity-ide://') || /[\\/]/.test(objPath))) return objPath;
         if (Array.isArray(p.artifactUris) && typeof p.artifactUris[0] === 'string') return p.artifactUris[0];
         if (isPathLike(p.title)) return p.title;
       }
@@ -496,7 +499,7 @@
 
   function matchesShallowHostError(root) {
     if (!root || root.nodeType !== 1 || isShallowErrorSkipEl(root)) return false;
-    if ((root.childElementCount ?? root.children?.length ?? 0) > 12) return false;
+    if ((root.childElementCount ?? root.children?.length ?? 0) > 40) return false;
     const queue = [root];
     let elCount = 0;
     let totalChars = 0;
@@ -505,9 +508,9 @@
       const el = queue[head];
       if (el !== root) {
         if (isShallowErrorSkipEl(el)) continue;
-        if ((el.childElementCount ?? el.children?.length ?? 0) > 12) return false;
+        if ((el.childElementCount ?? el.children?.length ?? 0) > 40) return false;
       }
-      if (++elCount > 12) return false;
+      if (++elCount > 40) return false;
       const kids = el.childNodes;
       if (!kids) continue;
       for (let i = 0; i < kids.length; i++) {
@@ -521,7 +524,7 @@
           if (totalChars > 4096) return false;
           parts.push(v);
         } else if (ch.nodeType === 1 && !isShallowErrorSkipEl(ch)) {
-          if (queue.length >= 12) return false;
+          if (queue.length >= 40) return false;
           queue.push(ch);
         }
       }
@@ -1300,7 +1303,7 @@
       const isInlineMermaid = opts.kind === 'mermaid' && !finalPath;
       if (finalPath && !isInlineMermaid && !/^[A-Za-z]:[\\/]/.test(finalPath) && !finalPath.startsWith('/')) {
         const wsHint = discoverWorkspaceRoot();
-        const res = await callOmniRpc('resolvePath', { rawPath: finalPath, workspaceHint: wsHint });
+        const res = await callOmniRpc('resolvePath', { rawPath: finalPath, workspaceHint: wsHint }, 800);
         if (res?.ok && res.absPath) finalPath = res.absPath;
         else if (wsHint) finalPath = normalizeSlashes(wsHint).replace(/\/$/, '') + '/' + finalPath.replace(/^\.\//, '');
       }
@@ -1604,11 +1607,36 @@ return;
 }
 const anchor = findClosest(el, 'a[href]');
 if (anchor) {
-if (anchor.hasAttribute('download') || anchor.getAttribute('data-testid') === 'entity-pill') return;
+if (anchor.hasAttribute('download')) return;
 const href = String(anchor.getAttribute('href') || '').trim();
+if (/^(?:file|antigravity-ide):/i.test(href) && !isRemote()) {
+const parsedLink = parseFileUriToPath(href);
+if (parsedLink.filePath && detectPreviewKind(parsedLink.filePath) === 'office') {
+ev.preventDefault();
+ev.stopPropagation();
+void openFile(parsedLink.filePath, { mode: ev.ctrlKey || ev.metaKey ? 'external' : 'workbench' });
+return;
+}
+}
+if (anchor.getAttribute('data-testid') === 'entity-pill') return;
 if (!isHttpUrl(href) || !findClosest(anchor, '.ag-prism-thought-overlay')) return;
 ev.preventDefault(); ev.stopPropagation(); void openUrl(href, resolveEffectiveLinkMode(ev));
 return;
+}
+if (!isRemote() && findClosest(el, '[data-testid="conversation-view"]')) {
+const pillEl = findClosest(el, '[data-testid="entity-pill"], [data-testid="file-pill"], [data-testid*="pill"], button, [role="button"], span[class*="cursor-pointer"]');
+if (pillEl) {
+const pillHint = readFiberFileHint(pillEl, 12);
+if (pillHint) {
+const parsedPill = parseFileUriToPath(pillHint);
+if (parsedPill.filePath && detectPreviewKind(parsedPill.filePath) === 'office') {
+ev.preventDefault();
+ev.stopPropagation();
+void openFile(parsedPill.filePath, { mode: ev.ctrlKey || ev.metaKey ? 'external' : 'workbench' });
+return;
+}
+}
+}
 }
 if ((urlHighlight?.size || pathHighlight?.size) && highlightedParentCount.get(el)) {
 let sel = '';
@@ -1984,14 +2012,26 @@ openContextMenuAt(ev.clientX || 0, ev.clientY || 0, built.header, built.entries)
       const subNode = viewEl.querySelector?.('[data-active-file-uri], [data-file-uri], [data-uri]');
       const subAttr = firstAttr(subNode, ['data-active-file-uri', 'data-file-uri', 'data-uri']);
       if (subAttr) return subAttr;
-      const fromSelf = readFiberFileHint(viewEl, 20);
+      const fromSelf = readFiberFileHint(viewEl, 40);
       if (fromSelf) return fromSelf;
       if (viewEl.firstElementChild) {
-        const fromChild = readFiberFileHint(viewEl.firstElementChild, 10);
+        const fromChild = readFiberFileHint(viewEl.firstElementChild, 16);
         if (fromChild) return fromChild;
       }
-      if (viewEl.parentElement && viewEl.parentElement !== D?.body && viewEl.parentElement !== D?.documentElement) {
-        return readFiberFileHint(viewEl.parentElement, 20);
+      let anc = viewEl.parentElement;
+      for (let i = 0; i < 4 && anc && anc !== D?.body && anc !== D?.documentElement; i++, anc = anc.parentElement) {
+        const fromAnc = readFiberFileHint(anc, 40);
+        if (fromAnc) return fromAnc;
+      }
+      const anchorHref = viewEl.querySelector?.('a[href^="file:"], a[href^="antigravity-ide:"]')?.getAttribute?.('href');
+      if (anchorHref) return anchorHref;
+      const kids = viewEl.querySelectorAll?.('button, a, [role="button"], [data-testid]');
+      if (kids && kids.length) {
+        const lim = Math.min(kids.length, 16);
+        for (let i = 0; i < lim; i++) {
+          const fromKid = readFiberFileHint(kids[i], 20);
+          if (fromKid) return fromKid;
+        }
       }
       return '';
     }
@@ -2244,9 +2284,10 @@ if (isRemote()) return;
 const opGen = rec.gen;
 if (hasHostUnsupportedState(rec.viewEl, rec.hostEl)) {
 if (rec.activeMode === 'workbench' && rec.iframe && serverMeta?.baseUrl && serverMeta?.token) {
-const nextSrc = buildViewerUrl(serverMeta, { filePath: rec.filePath, kind: detectPreviewKind(rec.filePath) });
+const kind = detectPreviewKind(rec.filePath);
+const nextSrc = buildViewerUrl(serverMeta, { filePath: rec.filePath, kind });
 if (rec.iframe.src !== nextSrc) { rec.iframe.removeAttribute('data-wb-ready'); rec.iframe.src = nextSrc; }
-pushWorkbenchSyncToIframe(rec.iframe, { filePath: rec.filePath });
+if (kind !== 'office') pushWorkbenchSyncToIframe(rec.iframe, { filePath: rec.filePath });
 } else {
 await rec.switchMode(true, { auto: true, gen: opGen });
 }
@@ -2388,6 +2429,8 @@ const isAuto = Boolean(opts.auto);
 const opGen = opts.gen ?? rec.gen;
 if (!isAuto) rec.userToggled = true;
 if (toWorkbench) {
+const previewKind = detectPreviewKind(rec.filePath);
+const isOffice = previewKind === 'office';
 const meta = await ensureServerMeta();
 if (isRecStale(rec, opGen)) return;
 if (isAuto && rec.userToggled) return;
@@ -2402,7 +2445,7 @@ ifr.className = 'ag-omni-aux-overlay';
 ifr.setAttribute('data-testid', 'ag-omni-aux-iframe');
 ifr.setAttribute('data-ag-prism-omni-owned', '1');
 ifr.setAttribute('referrerpolicy', 'no-referrer');
-ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+ifr.setAttribute('sandbox', isOffice ? 'allow-scripts allow-same-origin allow-forms allow-downloads' : 'allow-scripts allow-same-origin allow-forms');
 if (ifr.style) {
 ifr.style.backgroundColor = 'var(--ag-cs-tonal-0,var(--background,#0B0B0E))';
 ifr.style.opacity = '1';
@@ -2410,13 +2453,17 @@ ifr.style.pointerEvents = 'auto';
 }
 ifr.addEventListener('load', () => {
 if (!mountedAuxSwitches.has(rec)) return;
+if (detectPreviewKind(rec.filePath) !== 'office') {
 pushWorkbenchSyncToIframe(ifr, { filePath: rec.filePath });
+}
 if (!ifr.hasAttribute('data-wb-ready')) ifr.setAttribute('data-wb-ready', '1');
 });
 rec.iframe = ifr;
 rec.layer.appendChild(ifr);
+} else if (isOffice) {
+rec.iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
 }
-const nextSrc = buildViewerUrl(meta, { filePath: rec.filePath, kind: detectPreviewKind(rec.filePath) });
+const nextSrc = buildViewerUrl(meta, { filePath: rec.filePath, kind: previewKind });
 rec.iframe.hidden = false;
 if (rec.iframe.style) {
 rec.iframe.style.opacity = '1';
@@ -2424,7 +2471,7 @@ rec.iframe.style.pointerEvents = 'auto';
 rec.iframe.style.backgroundColor = 'var(--ag-cs-tonal-0,var(--background,#0B0B0E))';
 }
 if (rec.iframe.src !== nextSrc) { rec.iframe.removeAttribute('data-wb-ready'); rec.iframe.src = nextSrc; }
-pushWorkbenchSyncToIframe(rec.iframe, { filePath: rec.filePath });
+if (!isOffice) pushWorkbenchSyncToIframe(rec.iframe, { filePath: rec.filePath });
 syncAuxBarUi(rec, getStrings());
 syncAllAuxLayerRects();
 } else {

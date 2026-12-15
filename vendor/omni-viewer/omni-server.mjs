@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -575,6 +576,9 @@ export class OmniServer {
     this.sockets = new Set();
     this.sandboxMounts = new Map();
     this._workbenchModPromise = null;
+    this._officeProc = null;
+    this._officeInfo = null;
+    this._officeStarting = null;
   }
 
   get running() {
@@ -620,9 +624,113 @@ export class OmniServer {
       } catch {}
     }
     this.sockets.clear();
+    if (this._officeProc) {
+      try {
+        this._officeProc.kill();
+      } catch {}
+      this._officeProc = null;
+    }
+    this._officeInfo = null;
+    this._officeStarting = null;
     if (srv) {
       await new Promise((resolve) => srv.close(() => resolve()));
     }
+  }
+
+  _checkOfficeHealth(info) {
+    if (!info?.baseUrl) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      try {
+        const req = http.get(`${info.baseUrl}/healthz`, { timeout: 700 }, (res) => {
+          res.resume();
+          resolve(res.statusCode === 200);
+        });
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => {
+          try { req.destroy(); } catch {}
+          resolve(false);
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  async ensureOfficeServer() {
+    if (this._officeInfo && (await this._checkOfficeHealth(this._officeInfo))) {
+      return this._officeInfo;
+    }
+    if (this._officeStarting) return this._officeStarting;
+
+    this._officeStarting = (async () => {
+      const sidecarScript = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'office-viewer', 'dist', 'sidecar-server.mjs');
+      if (!fs.existsSync(sidecarScript)) {
+        return { ok: false, error: 'office-viewer_not_installed' };
+      }
+      if (this._officeProc) {
+        try { this._officeProc.kill(); } catch {}
+        this._officeProc = null;
+      }
+      this._officeInfo = null;
+
+      const officeToken = crypto.randomBytes(24).toString('hex');
+      const child = spawn(process.execPath, [sidecarScript, '--port=0', `--token=${officeToken}`], {
+        cwd: path.dirname(sidecarScript),
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          NODE_USE_ENV_PROXY: '0',
+        },
+      });
+      this._officeProc = child;
+
+      return await new Promise((resolve) => {
+        let settled = false;
+        let buf = '';
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        };
+        const timer = setTimeout(() => {
+          finish({ ok: false, error: 'office-viewer_start_timeout' });
+        }, 8000);
+
+        const onChunk = (chunk) => {
+          buf += String(chunk || '');
+          const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(buf);
+          if (m) {
+            const port = Number(m[1]);
+            const info = { ok: true, baseUrl: `http://127.0.0.1:${port}`, token: officeToken, port };
+            this._officeInfo = info;
+            finish(info);
+          }
+        };
+
+        child.stdout?.on('data', onChunk);
+        child.stderr?.on('data', onChunk);
+        child.on('error', (err) => {
+          if (this._officeProc === child) {
+            this._officeProc = null;
+            this._officeInfo = null;
+          }
+          finish({ ok: false, error: err?.message || 'office-viewer_spawn_failed' });
+        });
+        child.on('exit', () => {
+          if (this._officeProc === child) {
+            this._officeProc = null;
+            this._officeInfo = null;
+          }
+          finish({ ok: false, error: 'office-viewer_exited' });
+        });
+      });
+    })().finally(() => {
+      this._officeStarting = null;
+    });
+
+    return this._officeStarting;
   }
 
   getServerInfo() {
@@ -959,6 +1067,11 @@ export class OmniServer {
         return this._sendJson(res, 200, { ok: true, pid: process.pid, version: this.version });
       }
 
+      if (pathname === '/office-info') {
+        const off = await this.ensureOfficeServer();
+        return this._sendJson(res, off?.ok ? 200 : 503, off || { ok: false, error: 'office-viewer_unavailable' });
+      }
+
       if (pathname === '/meta') {
         const rawPath = u.searchParams.get('path') || '';
         const parsed = parseRawPathInput(rawPath);
@@ -1085,6 +1198,17 @@ export class OmniServer {
           }
         }
 
+        const officeExt = absPath ? path.extname(absPath).toLowerCase() : '';
+        if (resolvedKind === 'office' || ['.docx', '.doc', '.xlsx', '.xls', '.pptx'].includes(officeExt)) {
+          const off = await this.ensureOfficeServer();
+          if (off?.ok && off.baseUrl) {
+            const targetUrl = `${off.baseUrl}/ui.html?path=${encodeURIComponent(absPath)}&token=${encodeURIComponent(off.token || '')}`;
+            res.writeHead(302, { Location: targetUrl, 'Cache-Control': 'no-store' });
+            res.end();
+            return;
+          }
+        }
+
         let sandboxUrl = '';
         if (resolvedKind === 'html' && realTargetPath && st) {
           const mountId = this._registerSandboxDir(path.dirname(realTargetPath));
@@ -1173,6 +1297,10 @@ export class OmniServer {
     if (act === 'getServerInfo') {
       await this.start();
       return this.getServerInfo();
+    }
+
+    if (act === 'getOfficeServerInfo') {
+      return await this.ensureOfficeServer();
     }
 
     if (act === 'resolvePath') {
