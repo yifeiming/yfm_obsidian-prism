@@ -1458,12 +1458,110 @@ export class OmniServer {
       remotePosixPath = remotePosixPath.replace(/\\/g, '/');
       const theme = rawParams.theme === 'light' ? 'light' : 'dark';
       const localCached = await this.fetchRemoteOfficeFile(remoteHost, remotePosixPath);
+      const ext = path.extname(localCached).toLowerCase();
+      const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const safeScript = (code) => String(code || '').replace(/<\/script>/gi, '<\\/script>');
+
+      if (ext === '.docx') {
+        if (!this._docxPreviewBundle) {
+          const officeRoot = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'office-viewer', 'node_modules');
+          const jszipPath = path.join(officeRoot, 'jszip', 'dist', 'jszip.min.js');
+          const docxPath = path.join(officeRoot, 'docx-preview', 'dist', 'docx-preview.min.js');
+          try {
+            if (fs.existsSync(jszipPath) && fs.existsSync(docxPath)) {
+              this._docxPreviewBundle = {
+                jszip: safeScript(fs.readFileSync(jszipPath, 'utf8')),
+                docxPreview: safeScript(fs.readFileSync(docxPath, 'utf8')),
+              };
+            }
+          } catch {}
+        }
+        if (this._docxPreviewBundle) {
+          const buf = await fs.promises.readFile(localCached);
+          const b64 = buf.toString('base64');
+          const isDark = theme === 'dark';
+          const title = path.basename(localCached);
+          const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escHtml(title)}</title><style>
+            :root{color-scheme:${isDark ? 'dark' : 'light'}}
+            *{box-sizing:border-box}
+            html,body{margin:0;padding:0;height:100%;background:${isDark ? '#14161b' : '#e8ecf2'};color:${isDark ? '#e6e8ee' : '#1b1f24'};font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+            .tb{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:8px;padding:7px 14px;background:${isDark ? 'rgba(22,24,30,.92)' : 'rgba(248,250,252,.94)'};backdrop-filter:blur(10px);border-bottom:1px solid ${isDark ? 'rgba(255,255,255,.08)' : 'rgba(15,23,42,.08)'};font-size:12px}
+            .tb-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;opacity:.88}
+            .tb button{appearance:none;border:1px solid ${isDark ? 'rgba(255,255,255,.14)' : 'rgba(15,23,42,.14)'};background:${isDark ? 'rgba(255,255,255,.06)' : '#fff'};color:inherit;border-radius:6px;padding:3px 9px;cursor:pointer;font-size:12px;line-height:1.4}
+            .tb button:hover{background:${isDark ? 'rgba(255,255,255,.14)' : '#f1f5f9'}}
+            .tb-zoom{min-width:44px;text-align:center;font-variant-numeric:tabular-nums;opacity:.85}
+            #stage{width:100%;overflow:auto;padding:16px 12px 48px;display:flex;flex-direction:column;align-items:center}
+            #zoom-wrap{transform-origin:top center;transition:transform .08s ease-out}
+            #status{padding:36px 20px;font-size:13.5px;opacity:.75}
+            .docx-wrapper{background:transparent!important;padding:0!important;display:flex;flex-direction:column;align-items:center;gap:18px}
+            .docx-wrapper>section.docx{background:#fff!important;color:#111!important;box-shadow:0 6px 26px rgba(0,0,0,${isDark ? '.45' : '.14'})!important;margin:0!important;border-radius:3px}
+          </style></head><body>
+            <div class="tb">
+              <span class="tb-title">${escHtml(title)}</span>
+              <button id="z-out" title="缩小">−</button>
+              <span class="tb-zoom" id="z-val">100%</span>
+              <button id="z-in" title="放大">+</button>
+              <button id="z-fit" title="适应窗口宽度">适应宽度</button>
+              <button id="z-100" title="原始大小">100%</button>
+            </div>
+            <div id="stage"><div id="status">正在按 Word 原版式渲染文档...</div><div id="zoom-wrap"><div id="doc-root"></div></div></div>
+            <script>${this._docxPreviewBundle.jszip}</script>
+            <script>${this._docxPreviewBundle.docxPreview}</script>
+            <script>(async()=>{
+              const statusEl=document.getElementById('status');
+              const rootEl=document.getElementById('doc-root');
+              const wrapEl=document.getElementById('zoom-wrap');
+              const stageEl=document.getElementById('stage');
+              const zValEl=document.getElementById('z-val');
+              let zoom=1;
+              let baseWidth=0;
+              function applyZoom(z){
+                zoom=Math.max(0.35,Math.min(2.5,z));
+                wrapEl.style.transform=zoom===1?'':'scale('+zoom+')';
+                zValEl.textContent=Math.round(zoom*100)+'%';
+                const h=rootEl.scrollHeight||0;
+                if(h>0) wrapEl.style.height=(zoom<1?Math.ceil(h*zoom)+'px':'');
+              }
+              function fitWidth(){
+                const sec=rootEl.querySelector('section.docx');
+                if(!sec) return applyZoom(1);
+                baseWidth=sec.offsetWidth||baseWidth||816;
+                const avail=Math.max(320,(stageEl.clientWidth||window.innerWidth)-32);
+                applyZoom(avail<baseWidth?avail/baseWidth:1);
+              }
+              document.getElementById('z-out').onclick=()=>applyZoom(zoom-0.1);
+              document.getElementById('z-in').onclick=()=>applyZoom(zoom+0.1);
+              document.getElementById('z-fit').onclick=()=>fitWidth();
+              document.getElementById('z-100').onclick=()=>applyZoom(1);
+              window.addEventListener('resize',()=>{if(baseWidth&&(stageEl.clientWidth-32)<baseWidth)fitWidth();});
+              try{
+                const b64=${JSON.stringify(b64)};
+                const bin=atob(b64);
+                const bytes=new Uint8Array(bin.length);
+                for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+                await window.docx.renderAsync(bytes,rootEl,null,{
+                  className:'docx',
+                  inWrapper:true,
+                  ignoreWidth:false,
+                  ignoreHeight:false,
+                  breakPages:true,
+                  useBase64URL:true
+                });
+                statusEl.remove();
+                fitWidth();
+              }catch(err){
+                statusEl.textContent='Word 排版渲染失败：'+(err&&err.message?err.message:String(err));
+              }
+            })();</script>
+          </body></html>`;
+          return { ok: true, mode: 'html', engine: 'docx-preview', html };
+        }
+      }
+
       const off = await this.ensureOfficeServer();
       if (!off?.ok || !off.baseUrl) {
         return { ok: false, error: off?.error || 'office-viewer_unavailable' };
       }
-      const ext = path.extname(localCached).toLowerCase();
-      const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       const wrapDocHtml = (title, bodyHtml) => {
         const isDark = theme === 'dark';
         return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escHtml(title)}</title><style>
