@@ -2317,14 +2317,12 @@ openContextMenuAt(ev.clientX || 0, ev.clientY || 0, built.header, built.entries)
     }
 
 async function maybeAutoActivateAux(rec) {
-const sshHost = isRemote() ? getRemoteSshHost() : '';
-const kind = detectPreviewKind(rec.filePath);
-if (isRemote() && !(sshHost && kind === 'office')) return;
+if (isRemote()) return;
 const opGen = rec.gen;
 if (hasHostUnsupportedState(rec.viewEl, rec.hostEl)) {
-const activeMeta = sshHost ? getLocalMetaForOffice() : serverMeta;
-if (rec.activeMode === 'workbench' && rec.iframe && activeMeta?.baseUrl && activeMeta?.token) {
-const nextSrc = buildViewerUrl(activeMeta, { filePath: rec.filePath, kind, remoteHost: sshHost || undefined });
+if (rec.activeMode === 'workbench' && rec.iframe && serverMeta?.baseUrl && serverMeta?.token) {
+const kind = detectPreviewKind(rec.filePath);
+const nextSrc = buildViewerUrl(serverMeta, { filePath: rec.filePath, kind });
 if (rec.iframe.src !== nextSrc) { rec.iframe.removeAttribute('data-wb-ready'); rec.iframe.src = nextSrc; }
 if (kind !== 'office') pushWorkbenchSyncToIframe(rec.iframe, { filePath: rec.filePath });
 } else {
@@ -2415,9 +2413,7 @@ return candidates;
 }
 
 function decorateAuxUnsupportedViews(scopeEl) {
-const remoteNow = isRemote();
-const sshHost = remoteNow ? getRemoteSshHost() : '';
-if (remoteNow && !sshHost) {
+if (isRemote()) {
 for (const rec of Array.from(mountedAuxSwitches)) unmountSingleAuxSwitch(rec);
 return;
 }
@@ -2431,7 +2427,6 @@ if (!rawAttr) continue;
 const { filePath } = parseFileUriToPath(rawAttr);
 const ext = getFileExt(filePath);
 if (!ext || !AUX_SWITCHABLE_EXTS.has(ext)) continue;
-if (remoteNow && detectPreviewKind(filePath) !== 'office') continue;
 const hostEl = resolveAuxMountHost(viewEl);
 if (auxSwitchByHost.has(hostEl) || hasMountedAuxAncestor(hostEl)) continue;
 const portal = getAuxPortal();
