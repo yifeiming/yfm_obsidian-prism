@@ -1571,8 +1571,161 @@ export class OmniServer {
       if (ext === '.docx' || ext === '.doc') {
         const pdfPath = await this.convertWordToPdf(localCached);
         if (pdfPath) {
+          if (!this._pdfEngineScript) {
+            const pdfEngPath = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'office-viewer', 'dist', 'assets', 'pdf-engine.js');
+            try {
+              if (fs.existsSync(pdfEngPath)) {
+                this._pdfEngineScript = safeScript(fs.readFileSync(pdfEngPath, 'utf8'));
+              }
+            } catch {}
+          }
           const pdfBuf = await fs.promises.readFile(pdfPath);
-          return { ok: true, mode: 'pdf', engine: 'word-pdf', pdfBase64: pdfBuf.toString('base64') };
+          const pdfB64 = pdfBuf.toString('base64');
+          if (this._pdfEngineScript) {
+            const isDark = theme === 'dark';
+            const title = path.basename(localCached);
+            const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escHtml(title)}</title><style>
+              :root{color-scheme:${isDark ? 'dark' : 'light'}}
+              *{box-sizing:border-box}
+              html,body{margin:0;padding:0;height:100%;overflow:hidden;display:flex;flex-direction:column;background:${isDark ? '#14161b' : '#e8ecf2'};color:${isDark ? '#e6e8ee' : '#1b1f24'};font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+              .tb{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:7px 12px;background:${isDark ? 'rgba(22,24,30,.96)' : 'rgba(248,250,252,.96)'};border-bottom:1px solid ${isDark ? 'rgba(255,255,255,.08)' : 'rgba(15,23,42,.08)'};font-size:12px}
+              .tb-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto;min-width:60px;opacity:.9}
+              .tb-page{flex:0 0 auto;opacity:.75;font-variant-numeric:tabular-nums;margin-right:4px}
+              .tb button{flex:0 0 auto;appearance:none;border:1px solid ${isDark ? 'rgba(255,255,255,.14)' : 'rgba(15,23,42,.14)'};background:${isDark ? 'rgba(255,255,255,.06)' : '#fff'};color:inherit;border-radius:6px;padding:3px 8px;cursor:pointer;font-size:12px;line-height:1.4}
+              .tb button:hover{background:${isDark ? 'rgba(255,255,255,.14)' : '#f1f5f9'}}
+              .tb-zoom{flex:0 0 auto;min-width:42px;text-align:center;font-variant-numeric:tabular-nums;opacity:.85}
+              #stage{flex:1 1 auto;overflow:auto;padding:16px 12px 48px;display:flex;flex-direction:column;align-items:center;gap:14px}
+              #status{padding:36px 20px;font-size:13.5px;opacity:.75}
+              .pdf-page{position:relative;background:#fff;box-shadow:0 6px 26px rgba(0,0,0,${isDark ? '.45' : '.14'});border-radius:3px;overflow:hidden;flex:0 0 auto}
+              .pdf-page canvas{display:block;width:100%;height:100%}
+            </style></head><body>
+              <div class="tb">
+                <span class="tb-title">${escHtml(title)}</span>
+                <span class="tb-page" id="p-info"></span>
+                <button id="z-out" title="缩小">−</button>
+                <span class="tb-zoom" id="z-val">100%</span>
+                <button id="z-in" title="放大">+</button>
+                <button id="z-fit" title="适应窗口宽度">适应</button>
+              </div>
+              <div id="stage"><div id="status">正在渲染原版 PDF 页面...</div></div>
+              <script>${this._pdfEngineScript}</script>
+              <script>(async()=>{
+                const stageEl=document.getElementById('stage');
+                const statusEl=document.getElementById('status');
+                const zValEl=document.getElementById('z-val');
+                const pInfoEl=document.getElementById('p-info');
+                let pdfDoc=null;
+                let basePageWidth=612;
+                let scale=1;
+                let slots=[];
+                let renderGen=0;
+                let io=null;
+
+                async function renderSlot(slot, gen){
+                  if(!pdfDoc||slot.renderedGen===gen||slot.renderingGen===gen) return;
+                  slot.renderingGen=gen;
+                  try{
+                    const page=await pdfDoc.getPage(slot.num);
+                    if(gen!==renderGen) return;
+                    const vp=page.getViewport({scale});
+                    const dpr=Math.min(window.devicePixelRatio||1, 2);
+                    slot.el.style.width=Math.round(vp.width)+'px';
+                    slot.el.style.height=Math.round(vp.height)+'px';
+                    const canvas=slot.canvas;
+                    canvas.width=Math.max(1,Math.floor(vp.width*dpr));
+                    canvas.height=Math.max(1,Math.floor(vp.height*dpr));
+                    const ctx=canvas.getContext('2d',{alpha:false});
+                    ctx.setTransform(dpr,0,0,dpr,0,0);
+                    ctx.fillStyle='#ffffff';
+                    ctx.fillRect(0,0,vp.width,vp.height);
+                    await page.render({canvasContext:ctx,viewport:vp}).promise;
+                    if(gen===renderGen) slot.renderedGen=gen;
+                  }catch(e){
+                    console.error('pdf page render error',e);
+                  }finally{
+                    if(slot.renderingGen===gen) slot.renderingGen=0;
+                  }
+                }
+
+                function updatePageIndicator(){
+                  if(!slots.length) return;
+                  const top=stageEl.scrollTop+stageEl.clientHeight*0.25;
+                  let cur=1;
+                  for(const s of slots){
+                    if(s.el.offsetTop<=top) cur=s.num;
+                    else break;
+                  }
+                  pInfoEl.textContent=cur+' / '+slots.length+' 页';
+                }
+
+                async function layoutAll(newScale){
+                  if(!pdfDoc) return;
+                  scale=Math.max(0.5,Math.min(3.0,newScale));
+                  renderGen++;
+                  const gen=renderGen;
+                  zValEl.textContent=Math.round((scale/fitScale())*100)+'%';
+                  if(io) io.disconnect();
+                  const firstPage=await pdfDoc.getPage(1);
+                  const defVp=firstPage.getViewport({scale});
+                  for(const s of slots){
+                    s.renderedGen=0;
+                    s.renderingGen=0;
+                    s.el.style.width=Math.round(defVp.width)+'px';
+                    s.el.style.height=Math.round(defVp.height)+'px';
+                  }
+                  io=new IntersectionObserver((entries)=>{
+                    for(const ent of entries){
+                      if(!ent.isIntersecting) continue;
+                      const idx=Number(ent.target.dataset.idx);
+                      if(slots[idx]) void renderSlot(slots[idx], gen);
+                    }
+                  },{root:stageEl,rootMargin:'600px 0px'});
+                  for(const s of slots) io.observe(s.el);
+                  // Eagerly render first 2 pages immediately
+                  for(let i=0;i<Math.min(2,slots.length);i++) void renderSlot(slots[i], gen);
+                  updatePageIndicator();
+                }
+
+                function fitScale(){
+                  const avail=Math.max(320,(stageEl.clientWidth||window.innerWidth)-32);
+                  return avail/basePageWidth;
+                }
+
+                document.getElementById('z-out').onclick=()=>void layoutAll(scale*0.85);
+                document.getElementById('z-in').onclick=()=>void layoutAll(scale*1.18);
+                document.getElementById('z-fit').onclick=()=>void layoutAll(fitScale());
+                stageEl.addEventListener('scroll',updatePageIndicator,{passive:true});
+
+                try{
+                  const b64=${JSON.stringify(pdfB64)};
+                  const bin=atob(b64);
+                  const bytes=new Uint8Array(bin.length);
+                  for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+                  const eng=window.__OFFICE_PDF_ENGINE__;
+                  if(!eng||!eng.getDocument) throw new Error('PDF 引擎未初始化');
+                  pdfDoc=await eng.getDocument({data:bytes,useSystemFonts:true,isEvalSupported:false}).promise;
+                  const p1=await pdfDoc.getPage(1);
+                  basePageWidth=p1.getViewport({scale:1}).width||612;
+                  statusEl.remove();
+                  slots=[];
+                  for(let n=1;n<=pdfDoc.numPages;n++){
+                    const el=document.createElement('div');
+                    el.className='pdf-page';
+                    el.dataset.idx=String(n-1);
+                    const canvas=document.createElement('canvas');
+                    el.appendChild(canvas);
+                    stageEl.appendChild(el);
+                    slots.push({num:n,el,canvas,renderedGen:0,renderingGen:0});
+                  }
+                  await layoutAll(fitScale());
+                }catch(err){
+                  statusEl.textContent='原版 PDF 渲染失败：'+(err&&err.message?err.message:String(err));
+                }
+              })();</script>
+            </body></html>`;
+            return { ok: true, mode: 'html', engine: 'word-pdf-pdfjs', html };
+          }
+          return { ok: true, mode: 'pdf', engine: 'word-pdf', pdfBase64: pdfB64 };
         }
       }
 
