@@ -1263,6 +1263,17 @@ export class OmniServer {
           if (['.docx', '.doc', '.xlsx', '.xls', '.pptx'].includes(path.extname(remotePosixPath).toLowerCase())) {
             try {
               const localCached = await this.fetchRemoteOfficeFile(remoteHost, remotePosixPath);
+              const openMode = (u.searchParams.get('openMode') || 'browser').trim().toLowerCase();
+              if (openMode === 'app') {
+                await this.handleRpcAction('openExternal', { target: localCached });
+                const okHtml = Buffer.from(
+                  '<!doctype html><meta charset="utf-8"><title>Opened in Default App</title><body style="background:#0b0b0e;color:#e5e7eb;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;font-size:14px">已用本机默认程序打开，可关闭此标签页。<script>setTimeout(function(){window.close();},300);</script></body>',
+                  'utf8'
+                );
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': okHtml.length, 'Cache-Control': 'no-store' });
+                res.end(okHtml);
+                return;
+              }
               const off = await this.ensureOfficeServer();
               if (off?.ok && off.baseUrl) {
                 const targetUrl = `${off.baseUrl}/ui.html?path=${encodeURIComponent(localCached)}&token=${encodeURIComponent(off.token || '')}`;

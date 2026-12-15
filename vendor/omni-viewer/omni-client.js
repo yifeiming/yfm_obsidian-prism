@@ -2229,7 +2229,7 @@ openContextMenuAt(ev.clientX || 0, ev.clientY || 0, built.header, built.entries)
     }
 
     function syncAuxBarUi(rec, strings) {
-      if (!rec || !rec.bar) return;
+      if (!rec || !rec.bar || rec.isRemoteOfficeBar) return;
       const s = strings || getStrings();
       const isAuto = isAutoPreviewFilePath(rec.filePath);
       if (rec.btnWb) rec.btnWb.textContent = isAuto ? s.omniViewPreview : s.omniViewWorkbench;
@@ -2363,6 +2363,10 @@ const curRaw = extractAuxFileRef(rec.hostEl) || extractAuxFileRef(rec.viewEl);
 if (!curRaw) continue;
 const curPath = parseFileUriToPath(curRaw).filePath;
 if (curPath && curPath !== rec.filePath) {
+if (rec.isRemoteOfficeBar) {
+unmountSingleAuxSwitch(rec);
+continue;
+}
 const nextExt = getFileExt(curPath);
 const keepUnsupported = Boolean(nextExt && AUX_SWITCHABLE_EXTS.has(nextExt) && hostUnsupported);
 const keepAutoPreview = Boolean(nextExt && AUTO_PREVIEW_EXTS.has(nextExt) && isAutoPreviewAuxShell(rec.hostEl));
@@ -2413,7 +2417,9 @@ return candidates;
 }
 
 function decorateAuxUnsupportedViews(scopeEl) {
-if (isRemote()) {
+const remoteNow = isRemote();
+const sshHost = remoteNow ? getRemoteSshHost() : '';
+if (remoteNow && !sshHost) {
 for (const rec of Array.from(mountedAuxSwitches)) unmountSingleAuxSwitch(rec);
 return;
 }
@@ -2427,6 +2433,7 @@ if (!rawAttr) continue;
 const { filePath } = parseFileUriToPath(rawAttr);
 const ext = getFileExt(filePath);
 if (!ext || !AUX_SWITCHABLE_EXTS.has(ext)) continue;
+if (remoteNow && detectPreviewKind(filePath) !== 'office') continue;
 const hostEl = resolveAuxMountHost(viewEl);
 if (auxSwitchByHost.has(hostEl) || hasMountedAuxAncestor(hostEl)) continue;
 const portal = getAuxPortal();
@@ -2447,6 +2454,40 @@ bar.className = 'ag-omni-aux-bar';
 bar.setAttribute('data-testid', 'ag-omni-aux-switcher');
 bar.setAttribute('data-ag-prism-omni-owned', '1');
 if (bar.style) bar.style.pointerEvents = 'auto';
+if (remoteNow && sshHost) {
+const locMeta = getLocalMetaForOffice();
+if (!locMeta) { try { layer.remove(); } catch (_) {} continue; }
+const mkLink = (label, openMode) => {
+const a = D.createElement('a');
+a.className = 'ag-omni-btn';
+a.target = '_blank';
+a.rel = 'noopener noreferrer';
+a.style.textDecoration = 'none';
+a.textContent = label;
+a.href = buildViewerUrl(locMeta, { filePath, kind: 'office', remoteHost: sshHost }) + (openMode === 'app' ? '&openMode=app' : '');
+return a;
+};
+const aBrowser = mkLink('在浏览器中用 Office Viewer 预览', 'browser');
+aBrowser.setAttribute('data-active', '1');
+const aApp = mkLink('用本机 Word / WPS 打开', 'app');
+bar.appendChild(aBrowser);
+bar.appendChild(aApp);
+layer.appendChild(bar);
+portal.appendChild(layer);
+const rec = {
+viewEl, hostEl, layer, bar, btnWb: aBrowser, btnRaw: aApp,
+sandboxBadge: null, noticeEl: null, iframe: null,
+filePath, activeMode: 'raw', userToggled: true, sizeBlocked: false, fileSize: null, gen: 1,
+isRemoteOfficeBar: true,
+switchMode: async () => {},
+};
+auxSwitchByHost.set(hostEl, rec);
+auxSwitchByView.set(viewEl, rec);
+mountedAuxSwitches.add(rec);
+try { ensureAuxResizeObserver()?.observe?.(hostEl); } catch (_) {}
+syncAllAuxLayerRects();
+continue;
+}
 const btnWb = D.createElement('button');
 btnWb.type = 'button'; btnWb.className = 'ag-omni-btn';
 const btnRaw = D.createElement('button');
