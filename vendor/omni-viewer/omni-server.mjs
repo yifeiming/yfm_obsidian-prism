@@ -733,6 +733,112 @@ export class OmniServer {
     return this._officeStarting;
   }
 
+  async convertWordToPdf(localDocPath) {
+    const ext = path.extname(localDocPath).toLowerCase();
+    if (ext !== '.docx' && ext !== '.doc') return null;
+    const isValidPdf = (p) => {
+      try {
+        const st = fs.statSync(p);
+        if (!st.isFile() || st.size < 8) return false;
+        const fd = fs.openSync(p, 'r');
+        const head = Buffer.alloc(5);
+        const n = fs.readSync(fd, head, 0, 5, 0);
+        fs.closeSync(fd);
+        return n === 5 && head.toString('ascii') === '%PDF-';
+      } catch {
+        return false;
+      }
+    };
+    let hash = '';
+    try {
+      const buf = await fs.promises.readFile(localDocPath);
+      hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    } catch {
+      return null;
+    }
+    const cachePdf = `${localDocPath}.${hash}.pdf`;
+    if (isValidPdf(cachePdf)) return cachePdf;
+
+    if (!this._wordPdfInFlight) this._wordPdfInFlight = new Map();
+    if (this._wordPdfInFlight.has(cachePdf)) {
+      return await this._wordPdfInFlight.get(cachePdf);
+    }
+
+    const tmpPdf = `${cachePdf}.${process.pid}.${Date.now()}.tmp.pdf`;
+    const job = (async () => {
+      try {
+        if (process.platform === 'win32') {
+          const psScript = [
+            '$ErrorActionPreference = "Stop"',
+            '$src = $env:AG_WORD_SRC',
+            '$dst = $env:AG_WORD_DST',
+            '$app = $null; $doc = $null',
+            'foreach ($prog in @("Word.Application", "KWPS.Application")) {',
+            '  try { $app = New-Object -ComObject $prog; break } catch {}',
+            '}',
+            'if (-not $app) { exit 2 }',
+            'try {',
+            '  $app.Visible = $false',
+            '  try { $app.DisplayAlerts = 0 } catch {}',
+            '  $doc = $app.Documents.Open($src, $false, $true, $false, "", "", $true)',
+            '  $doc.ExportAsFixedFormat($dst, 17, $false, 0, 0, 1, 1, 0, $false, $true, 1, $true, $true, $false)',
+            '} finally {',
+            '  $noSave = 0',
+            '  if ($doc) { try { $doc.Close([ref]$noSave) } catch { try { $doc.Close() } catch {} } }',
+            '  if ($app) { try { $app.Quit([ref]$noSave) } catch { try { $app.Quit() } catch {} } }',
+            '}',
+          ].join('\n');
+          const encodedCmd = Buffer.from(psScript, 'utf16le').toString('base64');
+          await new Promise((resolve, reject) => {
+            const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCmd], {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+              env: { ...process.env, AG_WORD_SRC: localDocPath, AG_WORD_DST: tmpPdf },
+            });
+            let stderr = '';
+            child.stderr?.on('data', (c) => { stderr += c.toString('utf8'); });
+            const timer = setTimeout(() => {
+              try { child.kill(); } catch {}
+              reject(new Error('word_pdf_timeout'));
+            }, 90000);
+            child.on('error', (err) => { clearTimeout(timer); reject(err); });
+            child.on('close', (code) => {
+              clearTimeout(timer);
+              if (isValidPdf(tmpPdf)) resolve();
+              else reject(new Error(`word_pdf_exit_${code}: ${stderr.trim().slice(0, 240)}`));
+            });
+          });
+          await fs.promises.rename(tmpPdf, cachePdf);
+          return cachePdf;
+        }
+        // macOS / Linux fallback via LibreOffice if installed
+        const outDir = path.dirname(localDocPath);
+        await new Promise((resolve, reject) => {
+          const child = spawn('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', outDir, localDocPath], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error('soffice_timeout')); }, 90000);
+          child.on('error', (err) => { clearTimeout(timer); reject(err); });
+          child.on('close', (code) => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(`soffice_exit_${code}`)); });
+        });
+        const loOut = path.join(outDir, `${path.basename(localDocPath, ext)}.pdf`);
+        if (isValidPdf(loOut)) {
+          await fs.promises.rename(loOut, cachePdf);
+          return cachePdf;
+        }
+        return null;
+      } catch {
+        try { fs.rmSync(tmpPdf, { force: true }); } catch {}
+        return null;
+      }
+    })().finally(() => {
+      this._wordPdfInFlight.delete(cachePdf);
+    });
+
+    this._wordPdfInFlight.set(cachePdf, job);
+    return await job;
+  }
+
   async fetchRemoteOfficeFile(remoteHost, remotePath) {
     const host = String(remoteHost || '').trim();
     const rPath = String(remotePath || '').trim();
@@ -1461,6 +1567,14 @@ export class OmniServer {
       const ext = path.extname(localCached).toLowerCase();
       const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       const safeScript = (code) => String(code || '').replace(/<\/script>/gi, '<\\/script>');
+
+      if (ext === '.docx' || ext === '.doc') {
+        const pdfPath = await this.convertWordToPdf(localCached);
+        if (pdfPath) {
+          const pdfBuf = await fs.promises.readFile(pdfPath);
+          return { ok: true, mode: 'pdf', engine: 'word-pdf', pdfBase64: pdfBuf.toString('base64') };
+        }
+      }
 
       if (ext === '.docx') {
         if (!this._docxPreviewBundle) {

@@ -2506,11 +2506,19 @@ if (!rec.blobUrl) {
 const vs = readVisualState();
 const bg = vs.theme === 'light' ? '#f1f3f6' : '#111216';
 const fg = vs.theme === 'light' ? '#334155' : '#cbd5e1';
-rec.iframe.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:${bg};color:${fg};font-family:sans-serif;font-size:14px">正在从远程服务器加载文档预览...</body>`;
+rec.iframe.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:${bg};color:${fg};font-family:sans-serif;font-size:14px;padding:0 24px;text-align:center">正在加载原版排版预览（首次通过本机 Word 导出 PDF 约 5–25 秒，后续秒开）...</body>`;
 const opGen = rec.gen;
-const res = await callOmniRpc('renderRemoteOffice', { remoteHost: sshHost, remotePath: filePath, theme: vs.theme }, 45000);
+const res = await callOmniRpc('renderRemoteOffice', { remoteHost: sshHost, remotePath: filePath, theme: vs.theme }, 100000);
 if (isRecStale(rec, opGen)) return;
-if (res?.ok && res.html) {
+if (res?.ok && res.mode === 'pdf' && res.pdfBase64) {
+const bin = W.atob(res.pdfBase64);
+const bytes = new Uint8Array(bin.length);
+for (let bi = 0; bi < bin.length; bi++) bytes[bi] = bin.charCodeAt(bi);
+const blob = new Blob([bytes], { type: 'application/pdf' });
+rec.blobUrl = W.URL.createObjectURL(blob);
+rec.iframe.removeAttribute('srcdoc');
+rec.iframe.src = `${rec.blobUrl}#view=FitH`;
+} else if (res?.ok && res.html) {
 const blob = new Blob([res.html], { type: 'text/html;charset=utf-8' });
 rec.blobUrl = W.URL.createObjectURL(blob);
 rec.iframe.removeAttribute('srcdoc');
