@@ -2506,7 +2506,7 @@ if (!rec.blobUrl) {
 const vs = readVisualState();
 const bg = vs.theme === 'light' ? '#f1f3f6' : '#111216';
 const fg = vs.theme === 'light' ? '#334155' : '#cbd5e1';
-rec.iframe.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:${bg};color:${fg};font-family:sans-serif;font-size:14px;padding:0 24px;text-align:center">正在加载原版排版预览（首次通过本机 Word 导出 PDF 约 5–25 秒，后续秒开）...</body>`;
+rec.iframe.srcdoc = `<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:${bg};color:${fg};font-family:sans-serif;font-size:14px;padding:0 24px;text-align:center">正在加载原版排版预览（首次约 1–3 秒，后续秒开）...</body>`;
 const opGen = rec.gen;
 const res = await callOmniRpc('renderRemoteOffice', { remoteHost: sshHost, remotePath: filePath, theme: vs.theme }, 100000);
 if (isRecStale(rec, opGen)) return;
